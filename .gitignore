@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.conf
+!plex-jellyfin-sync.conf.example
+state/
+*.log

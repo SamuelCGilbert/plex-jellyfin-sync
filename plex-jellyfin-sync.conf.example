@@ -1,0 +1,49 @@
+# plex-jellyfin-sync settings. Copy to plex-jellyfin-sync.conf and pass it with --config,
+# or set the same names as environment variables (they override the file).
+
+# ---- Plex
+PLEX_URL=http://127.0.0.1:32400
+# The token of the Plex account whose watch state you want synced. Give one of these:
+PLEX_TOKEN=
+#PLEX_TOKEN_FILE=/run/secrets/plex-token
+# ...or read the server owner's token from Plex's Preferences.xml (mount it read-only):
+#PLEX_PREFERENCES=/plex/Preferences.xml
+# Only these Plex libraries (comma-separated names). Empty = every movie and TV library.
+PLEX_LIBRARIES=
+
+# ---- Jellyfin
+JELLYFIN_URL=http://127.0.0.1:8096
+# An API key (Dashboard -> API Keys) and the user to sync with:
+JELLYFIN_API_KEY=
+#JELLYFIN_API_KEY_FILE=/run/secrets/jellyfin-api-key
+JELLYFIN_USER=
+
+# ---- What to sync: both | plex-to-jellyfin | jellyfin-to-plex | off
+SYNC_WATCHED=both
+SYNC_WATCHLIST=both
+SYNC_PLAYLISTS=both
+
+# The Jellyfin collection that mirrors the Plex watchlist. It's made when needed.
+WATCHLIST_COLLECTION=Want to watch
+# Take a movie off both lists once it's watched (shows stay): yes | no
+WATCHLIST_REMOVE_WATCHED_MOVIES=yes
+
+# ---- Matching
+# Items are paired by file path, then by IMDb/TMDb/TVDb id. If the two servers see your media under
+# different paths, map Plex's prefix to Jellyfin's (several: separate with ;):
+#PATH_MAP=/data/media=/media
+PATH_MAP=
+
+# ---- Where the sync keeps what it saw last time (must persist between runs)
+STATE_DIR=./state
+
+# ---- Safety limits: a run that would unwatch or remove more than this changes nothing and fails,
+# until you run it once with --force.
+MAX_UNWATCH=25
+MAX_REMOVALS=25
+
+# On the first run, resume points older than this aren't copied (Plex's Continue Watching uses 16 weeks).
+RESUME_MAX_AGE_DAYS=112
+# How often to rebuild the list of Plex items (hours).
+INDEX_MAX_AGE_HOURS=24
+HTTP_TIMEOUT=60

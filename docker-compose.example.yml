@@ -1,0 +1,18 @@
+services:
+  plex-jellyfin-sync:
+    image: ghcr.io/samuelcgilbert/plex-jellyfin-sync:latest
+    container_name: plex-jellyfin-sync
+    restart: unless-stopped
+    # host networking lets it reach Plex and Jellyfin on 127.0.0.1; otherwise use their LAN addresses below
+    network_mode: host
+    environment:
+      PLEX_URL: http://127.0.0.1:32400
+      PLEX_TOKEN: your-plex-token
+      JELLYFIN_URL: http://127.0.0.1:8096
+      JELLYFIN_API_KEY: your-jellyfin-api-key
+      JELLYFIN_USER: your-jellyfin-user
+      TZ: Etc/UTC  # your time zone, for the times in the log
+    volumes:
+      - ./state:/state
+    # first time: `docker compose run --rm plex-jellyfin-sync --dry-run` to see what it would change
+    command: ["--loop", "300"]
