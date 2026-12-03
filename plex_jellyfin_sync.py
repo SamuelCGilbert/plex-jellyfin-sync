@@ -10,7 +10,7 @@ to the other side:
 When both sides changed the same thing between two runs, the newer change wins. On the first run nothing
 is unwatched or removed: watched on either side means watched on both, and lists are merged.
 
-Python 3.8+ standard library only. Usage:
+Python 3.10+, standard library only. Usage:
   plex_jellyfin_sync.py [--config FILE] [--dry-run] [--loop SECONDS] [--force] [--reindex]
 Settings come from the config file and/or environment variables; see plex-jellyfin-sync.conf.example.
 """

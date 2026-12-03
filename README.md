@@ -31,7 +31,7 @@ Each run, it reads both servers and compares them with what they looked like at 
 ## Requirements
 
 - Plex Media Server and Jellyfin (tested with Jellyfin 12.4), both reachable from where it runs.
-- Python 3.8 or newer, or Docker.
+- Python 3.10 or newer (tested on 3.10 and 3.13), or Docker.
 - A **Plex token** for the account to sync. The server owner's token is in Plex's `Preferences.xml` (`PlexOnlineToken`); `PLEX_PREFERENCES` can read it from there. Otherwise see Plex's article [Finding an authentication token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/). The watchlist lives on plex.tv, so this needs internet access.
 - A **Jellyfin API key** (Dashboard → API Keys) and the name of the Jellyfin user to sync.
 
