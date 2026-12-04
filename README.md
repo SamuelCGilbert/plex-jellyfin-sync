@@ -11,7 +11,7 @@ It's made for a household where one person prefers Plex and another prefers Jell
 | Plex | Jellyfin | Notes |
 |---|---|---|
 | Watched / unwatched | Played / unplayed | Rewatches add to the play count on the other side too |
-| Resume point | Resume point | A watched item gets no resume point, so it doesn't stay in Continue Watching |
+| Resume point | Resume point | A watched item gets no resume point, so it doesn't stay in Continue Watching. To keep one for a rewatch you stopped partway, set `KEEP_REWATCH_RESUME` |
 | Star rating | Rating | Plex's 1–10 scale on both sides |
 | Watchlist | A collection, "Want to watch" by default | A collection, not a playlist: adding a show to a Jellyfin playlist adds every episode |
 | Playlists | Playlists | Adds, removals, new and deleted playlists. Smart playlists are left out |
@@ -24,7 +24,8 @@ Each run, it reads both servers and compares them with what they looked like at 
 
 - **Both sides changed the same item since the last run:** the newer change wins, by play time. An unwatch has no time of its own, so it counts as the time it was noticed.
 - **Watched beats a resume point** on the same item: a watched film you've started again doesn't come back as half-watched.
-- **First run (no state yet):** nothing is unwatched or removed. Watched on either side means watched on both. Between two resume points, the newer one wins. Resume points older than 16 weeks (`RESUME_MAX_AGE_DAYS`) aren't copied; Plex's own Continue Watching ignores those too. The watchlist and same-name playlists are merged.
+- **Rewatches stopped partway** (`KEEP_REWATCH_RESUME=yes`, off by default): a watched item keeps its resume point and stays watched on both sides, with the same play count. Finishing the rewatch adds a play and clears the resume point on both sides. Use it when both your apps can hide a watched item from Continue Watching, or you don't mind it staying there until you finish it. Turning the setting on doesn't copy resume points that watched items already have; only changes after that are synced. Plex can't clear a watched item's resume point by itself, so to clear one there the tool marks the item unwatched and then watched again as many times as its play count (Plex adds no history entries for this).
+- **First run (no state yet):** nothing is unwatched or removed. Watched on either side means watched on both. Between two resume points, the newer one wins (with `KEEP_REWATCH_RESUME`, also on items watched on both sides). Resume points older than 16 weeks (`RESUME_MAX_AGE_DAYS`) aren't copied; Plex's own Continue Watching ignores those too. The watchlist and same-name playlists are merged.
 - **Watchlist:** a title added on either side is added to the other once it's in both libraries. A title not in your library yet stays on the Plex watchlist only, and moves into the collection when it arrives (from Overseerr/Jellyseerr, say). A movie you watch drops off both lists (`WATCHLIST_REMOVE_WATCHED_MOVIES`). Plex does the same with its own watchlist.
 - **Safety limits:** a run that would unwatch more than `MAX_UNWATCH` items, or remove more than `MAX_REMOVALS` watchlist or playlist entries, changes nothing and exits with an error. This catches things like a library that's offline or a token for the wrong account. Once you've checked that it's right, run it once with `--force`. If an item disappears from one server, its watch state is not removed from the other.
 
@@ -105,6 +106,7 @@ Set them in the config file (`--config`), as environment variables, or both; env
 | `STATE_DIR` | `./state` (`/state` in Docker) | Must persist between runs |
 | `MAX_UNWATCH`, `MAX_REMOVALS` | `25` | Safety limits per run |
 | `RESUME_MAX_AGE_DAYS` | `112` | First run only |
+| `KEEP_REWATCH_RESUME` | `no` | `yes`: a watched item keeps a resume point when you stop a rewatch partway. See [How it decides](#how-it-decides) |
 | `INDEX_MAX_AGE_HOURS` | `24` | How often the full list of Plex items is re-read. New items are picked up sooner when needed |
 | `HTTP_TIMEOUT` | `60` | Seconds |
 

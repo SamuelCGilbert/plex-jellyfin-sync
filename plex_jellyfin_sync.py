@@ -27,7 +27,7 @@ import urllib.request
 from collections import namedtuple
 from datetime import datetime, timezone
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 DEFAULTS = {
     "PLEX_URL": "http://127.0.0.1:32400",
@@ -50,9 +50,11 @@ DEFAULTS = {
     "MAX_REMOVALS": "25",
     "INDEX_MAX_AGE_HOURS": "24",
     "RESUME_MAX_AGE_DAYS": "112",
+    "KEEP_REWATCH_RESUME": "no",
     "HTTP_TIMEOUT": "60",
 }
 DIRECTIONS = ("both", "plex-to-jellyfin", "jellyfin-to-plex", "off")
+YES, NO = ("yes", "true", "on", "1"), ("no", "false", "off", "0", "")
 LIB = "identifier=com.plexapp.plugins.library"
 DISCOVER = "https://discover.provider.plex.tv"
 POS_TOL = 10  # seconds: resume points closer than this count as the same
@@ -100,6 +102,10 @@ def load_config(path=None, env=None):
         cfg[k] = cfg[k].strip().lower()
         if cfg[k] not in DIRECTIONS:
             raise SyncError(f"{k} must be one of {', '.join(DIRECTIONS)}")
+    v = cfg["KEEP_REWATCH_RESUME"].strip().lower()
+    if v not in YES + NO:
+        raise SyncError("KEEP_REWATCH_RESUME must be yes or no")
+    cfg["KEEP_REWATCH_RESUME"] = "yes" if v in YES else "no"
     if not cfg["JELLYFIN_USER"]:
         raise SyncError("JELLYFIN_USER is not set")
     return cfg
@@ -163,7 +169,8 @@ def when(ts):
 # played, play count, resume point (s), rating (0-10 or None), last played (epoch)
 St = namedtuple("St", "played count pos rating last")
 DEFAULT = St(False, 0, 0, None, 0)
-# what one side should become: kind "played" | "unplayed"; pos (s, unplayed only); t = when it happened;
+# what one side should become: kind "played" | "unplayed"; pos = resume point (s): for "played" only with
+# KEEP_REWATCH_RESUME, otherwise None (a watched item's resume point is left out); t = when it happened;
 # delta = extra plays to add to the play count; rewatch = the source was already watched before
 Target = namedtuple("Target", "kind pos t delta rewatch")
 
@@ -192,40 +199,53 @@ def jf_state(ud):
               epoch(ud.get("LastPlayedDate")))
 
 
-def watch_event(c, b, now):
-    """What changed in one side's watch state since the base. A watched item's resume point is ignored."""
+def watch_event(c, b, now, keep_resume=False):
+    """What changed in one side's watch state since the base. A watched item's resume point (a rewatch
+    stopped partway) is ignored, unless keep_resume (KEEP_REWATCH_RESUME) is on."""
     if c.played and (not b.played or c.count > b.count):
-        return Target("played", 0, c.last or now, max(1, c.count - b.count) if b.played else 1, b.played)
+        return Target("played", c.pos if keep_resume else None, c.last or now,
+                      max(1, c.count - b.count) if b.played else 1, b.played)
     if b.played and not c.played:
         return Target("unplayed", c.pos, c.last if c.pos else now, 0, False)
     if not c.played and abs(c.pos - b.pos) > POS_TOL:
         return Target("unplayed", c.pos, c.last or now, 0, False)
+    if keep_resume and c.played and abs(c.pos - b.pos) > POS_TOL:
+        return Target("played", c.pos, c.last or now, 0, False)
     return None
 
 
 def same_target(a, b):
-    return a.kind == b.kind and (a.kind == "played" or abs(a.pos - b.pos) <= POS_TOL)
+    return a.kind == b.kind and abs((a.pos or 0) - (b.pos or 0)) <= POS_TOL
 
 
-def plan_watch(p, j, bp, bj, now, resume_max_age=None):
+def plan_watch(p, j, bp, bj, now, resume_max_age=None, keep_resume=False):
     """-> (target for Plex, target for Jellyfin); None means leave that side alone.
     resume_max_age (s): on first contact, older resume points are not copied (like Plex, whose Continue
     Watching skips items not played for 16 weeks)."""
     if bp is None or bj is None:  # first contact: watched anywhere wins; else the newer resume point
+        old = bool(resume_max_age) and max(p.last, j.last) < now - resume_max_age
+
+        def resume(s):  # a watched item's resume point travels with it only if it's kept and recent
+            if not keep_resume:
+                return None
+            return 0 if resume_max_age and s.last < now - resume_max_age else s.pos
+
         if p.played and j.played:
-            return None, None
+            if not keep_resume or abs(p.pos - j.pos) <= POS_TOL or old:
+                return None, None
+            if p.last >= j.last:
+                return None, Target("played", p.pos, p.last, 0, False)
+            return Target("played", j.pos, j.last, 0, False), None
         if p.played:
-            return None, Target("played", 0, p.last or now, 1, False)
+            return None, Target("played", resume(p), p.last or now, 1, False)
         if j.played:
-            return Target("played", 0, j.last or now, 1, False), None
-        if abs(p.pos - j.pos) <= POS_TOL:
-            return None, None
-        if resume_max_age and max(p.last, j.last) < now - resume_max_age:
+            return Target("played", resume(j), j.last or now, 1, False), None
+        if abs(p.pos - j.pos) <= POS_TOL or old:
             return None, None
         if p.last >= j.last:
             return None, Target("unplayed", p.pos, p.last, 0, False)
         return Target("unplayed", j.pos, j.last, 0, False), None
-    ep, ej = watch_event(p, bp, now), watch_event(j, bj, now)
+    ep, ej = watch_event(p, bp, now, keep_resume), watch_event(j, bj, now, keep_resume)
     if ep and ej:
         if same_target(ep, ej):
             return None, None
@@ -251,11 +271,16 @@ def plan_rating(p, j, bp, bj):
 
 def target_ops(target, other):
     """Turn a target into the write operations needed on a side whose current state is `other`.
-    Ops: ('played', t, delta) ('unplayed',) ('progress', pos, t)."""
+    Ops: ('played', t, delta) ('unplayed',) ('progress', pos, t); and on a watched item (KEEP_REWATCH_RESUME)
+    ('resume', pos, t) to set its resume point and ('clear-resume', play count) to clear it."""
     ops = []
     if target.kind == "played":
+        pos = other.pos
         if not other.played or target.rewatch:
             ops.append(("played", target.t, target.delta))
+            pos = 0  # marking an item watched clears its resume point, on both servers
+        if target.pos is not None and abs(pos - target.pos) > POS_TOL:
+            ops.append(("resume", target.pos, target.t) if target.pos > 0 else ("clear-resume", other.count))
         return ops
     if other.played or (target.pos == 0 and other.pos > 0):
         ops.append(("unplayed",))
@@ -585,6 +610,8 @@ class Sync:
         self.state_file = os.path.join(self.state_dir, "sync-state.json")
         self.index_file = os.path.join(self.state_dir, "plex-index.json")
         self.counts = {"to_plex": 0, "to_jf": 0, "watchlist": 0, "playlists": 0}
+        self.keep_resume = cfg.get("KEEP_REWATCH_RESUME") == "yes"
+        self.st = {}
 
     # ------------------------------------------------ state files
     def load(self, path, default):
@@ -633,11 +660,12 @@ class Sync:
 
     # ------------------------------------------------ main
     def run(self):
-        st = self.load(self.state_file, {"version": 2})
+        st = self.st = self.load(self.state_file, {"version": 2})
         sections = self.plex.sections(self.cfg["PLEX_LIBRARIES"])
         if not sections:
             raise SyncError("no Plex movie or show libraries found")
         idx = self.plex_index(sections)
+        self.finish_plex_recounts(st)
         psnap = self.plex_snapshot(sections)
         for rk, m in psnap.items():  # newly added items are in the snapshot before the next re-index
             idx["items"].setdefault(rk, index_entry(m))
@@ -716,7 +744,8 @@ class Sync:
             else:
                 p = DEFAULT
             j = jf_state(self.jitems[jid].get("UserData"))
-            to_plex, to_jf = plan_watch(p, j, bp, bj, self.now, float(self.cfg["RESUME_MAX_AGE_DAYS"]) * 86400)
+            to_plex, to_jf = plan_watch(p, j, bp, bj, self.now, float(self.cfg["RESUME_MAX_AGE_DAYS"]) * 86400,
+                                        self.keep_resume)
             r_plex, r_jf = plan_rating(p, j, bp, bj)
             if direction == "plex-to-jellyfin":
                 to_plex = r_plex = None
@@ -763,14 +792,45 @@ class Sync:
             self.plex.scrobble(rk)
         elif o[0] == "unplayed":
             self.plex.unscrobble(rk)
-        elif o[0] == "progress":
+        elif o[0] in ("progress", "resume"):  # on a watched item, progress keeps it watched
             self.plex.progress(rk, o[1])
+        elif o[0] == "clear-resume":
+            self.plex_recount(rk, max(1, o[1]))
         elif o[0] == "rate":
             self.plex.rate(rk, o[1])
 
+    def plex_recount(self, rk, count):
+        """Clear a watched item's resume point in Plex, keeping its play count. Plex ignores progress
+        time=0, and only unscrobble clears the resume point: so unscrobble, then scrobble `count` times
+        (neither adds a history entry). The planned count is saved first, so a run that stops halfway
+        finishes it next time instead of reading the item as unwatched."""
+        if self.dry:
+            return
+        pending = self.st.setdefault("plex_recount", {})
+        pending[rk] = count
+        self.save(self.state_file, self.st)
+        self.plex.unscrobble(rk)
+        for _ in range(count):
+            self.plex.scrobble(rk)
+        del pending[rk]
+
+    def finish_plex_recounts(self, st):
+        pending = st.get("plex_recount") or {}
+        for rk, count in list(pending.items()):
+            m = self.plex.item(rk)
+            have = int((m or {}).get("viewCount") or 0)
+            if m and have < count:
+                log(f"  -> Plex     {plex_title(m)}: finishing an interrupted resume-point clear ({count} plays)")
+                for _ in range(count - have):
+                    self.plex.scrobble(rk)
+            if not self.dry:
+                del pending[rk]
+        if not pending:
+            st.pop("plex_recount", None)
+
     def apply_jf(self, jid, o, cur):
         if o[0] == "played":
-            # watched wins over a resume point, so the item doesn't sit in Continue Watching
+            # watched wins over a resume point (with KEEP_REWATCH_RESUME, a 'resume' op may follow)
             self.jf.set_userdata(jid, {"Played": True, "PlayCount": max(1, cur.count + o[2]),
                                        "LastPlayedDate": iso(o[1]), "PlaybackPositionTicks": 0})
         elif o[0] == "unplayed":
@@ -778,6 +838,10 @@ class Sync:
         elif o[0] == "progress":
             self.jf.set_userdata(jid, {"Played": False, "PlaybackPositionTicks": o[1] * TICKS,
                                        "LastPlayedDate": iso(o[2])})
+        elif o[0] == "resume":  # keeps Played and the play count
+            self.jf.set_userdata(jid, {"PlaybackPositionTicks": o[1] * TICKS, "LastPlayedDate": iso(o[2])})
+        elif o[0] == "clear-resume":
+            self.jf.set_userdata(jid, {"PlaybackPositionTicks": 0})
         elif o[0] == "rate":
             if o[1] is None:
                 self.jf.clear_rating(jid)
@@ -1057,6 +1121,10 @@ def describe(o):
         return "unwatched"
     if o[0] == "progress":
         return f"resume at {o[1] // 60}:{o[1] % 60:02d} ({when(o[2])})"
+    if o[0] == "resume":
+        return f"still watched, resume at {o[1] // 60}:{o[1] % 60:02d} ({when(o[2])})"
+    if o[0] == "clear-resume":
+        return "still watched, resume point cleared"
     if o[0] == "rate":
         return "rating cleared" if o[1] is None else f"rating {o[1]:g}/10"
     return str(o)

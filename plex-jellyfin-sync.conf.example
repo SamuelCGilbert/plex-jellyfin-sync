@@ -42,6 +42,10 @@ STATE_DIR=./state
 MAX_UNWATCH=25
 MAX_REMOVALS=25
 
+# A rewatch stopped partway: yes = a watched item keeps its resume point (it stays watched, on both sides);
+# no = watched items get no resume point, so they don't stay in Continue Watching.
+KEEP_REWATCH_RESUME=no
+
 # On the first run, resume points older than this aren't copied (Plex's Continue Watching uses 16 weeks).
 RESUME_MAX_AGE_DAYS=112
 # How often to rebuild the list of Plex items (hours).

@@ -29,6 +29,7 @@ class FakePlex:
         self.pls = {}         # rk -> {"title", "entries": [(itemid, rk)]}
         self.next_id = 1000
         self.writes = 0
+        self.fail_scrobble = 0  # make the next n scrobbles fail, like a server that went away
 
     def add(self, rk, typ, title, path, ids, guid=None):
         self.items[rk] = {"ratingKey": rk, "type": typ, "title": title, "guid": guid or f"plex://{typ}/{rk}g",
@@ -54,6 +55,9 @@ class FakePlex:
         return dict(self.items[rk]) if rk in self.items else None
 
     def scrobble(self, rk):
+        if self.fail_scrobble:
+            self.fail_scrobble -= 1
+            raise ConnectionError("Plex went away")
         m = self.items[rk]
         self.writes += 1
         m["viewCount"] = (m.get("viewCount") or 0) + 1
@@ -331,6 +335,64 @@ class Rules(unittest.TestCase):
                          [("unplayed",)])
         self.assertEqual(s.target_ops(s.Target("unplayed", 0, 9, 0, False), fresh), [])
 
+    def test_keep_resume_off_by_default(self):
+        cfg = s.load_config(env={"JELLYFIN_USER": "u"})
+        self.assertEqual(cfg["KEEP_REWATCH_RESUME"], "no")
+        self.assertEqual(s.load_config(env={"JELLYFIN_USER": "u", "KEEP_REWATCH_RESUME": "True"})
+                         ["KEEP_REWATCH_RESUME"], "yes")
+        with self.assertRaises(s.SyncError):
+            s.load_config(env={"JELLYFIN_USER": "u", "KEEP_REWATCH_RESUME": "maybe"})
+
+    def test_keep_resume_rewatch_partway(self):
+        b = s.St(True, 1, 0, None, 100)
+        p = s.St(True, 1, 600, None, 900)      # rewatch stopped at 10:00
+        to_p, to_j = s.plan_watch(p, b, b, b, 1000, keep_resume=True)
+        self.assertIsNone(to_p)
+        self.assertEqual((to_j.kind, to_j.pos, to_j.delta, to_j.t), ("played", 600, 0, 900))
+        self.assertEqual(s.target_ops(to_j, b), [("resume", 600, 900)])
+        # Plex and Jellyfin round differently: a few seconds apart is the same resume point
+        self.assertEqual(s.plan_watch(p._replace(pos=605), b._replace(pos=600), p, b._replace(pos=600), 1000,
+                                      keep_resume=True), (None, None))
+
+    def test_keep_resume_finished_rewatch_clears_resume_point(self):
+        b = s.St(True, 1, 600, None, 100)      # both sides: watched, rewatch stopped at 10:00
+        p = s.St(True, 2, 0, None, 900)        # rewatch finished in Plex
+        to_p, to_j = s.plan_watch(p, b, b, b, 1000, keep_resume=True)
+        self.assertEqual((to_j.kind, to_j.pos, to_j.delta, to_j.rewatch), ("played", 0, 1, True))
+        self.assertEqual(s.target_ops(to_j, b), [("played", 900, 1)])   # marking watched clears it
+
+    def test_keep_resume_cleared_without_a_new_play(self):
+        b = s.St(True, 3, 600, None, 100)
+        j = s.St(True, 3, 0, None, 900)        # "mark watched" in Jellyfin: resume point gone, same count
+        to_p, to_j = s.plan_watch(b, j, b, b, 1000, keep_resume=True)
+        self.assertIsNone(to_j)
+        self.assertEqual(s.target_ops(to_p, b), [("clear-resume", 3)])
+        self.assertEqual(s.plan_watch(b, j, b, b, 1000), (None, None))  # setting off: ignored
+
+    def test_keep_resume_both_moved_newer_wins(self):
+        b = s.St(True, 1, 0, None, 100)
+        p = s.St(True, 1, 600, None, 900)
+        j = s.St(True, 1, 1200, None, 950)
+        to_p, to_j = s.plan_watch(p, j, b, b, 1000, keep_resume=True)
+        self.assertEqual((to_p.kind, to_p.pos), ("played", 1200))
+        self.assertIsNone(to_j)
+
+    def test_keep_resume_first_contact(self):
+        now = 1000 + 200 * 86400
+        age = 112 * 86400
+        p = s.St(True, 1, 600, None, now - 50)
+        j = s.St(True, 2, 0, None, now - 100)
+        self.assertEqual(s.plan_watch(p, j, None, None, now, age), (None, None))       # off: unchanged
+        to_p, to_j = s.plan_watch(p, j, None, None, now, age, keep_resume=True)        # newer one wins
+        self.assertEqual((to_p, to_j.kind, to_j.pos, to_j.delta), (None, "played", 600, 0))
+        old = p._replace(last=1000)
+        self.assertEqual(s.plan_watch(old, j._replace(last=900), None, None, now, age, keep_resume=True),
+                         (None, None))                                                 # too old: left
+        to_p, to_j = s.plan_watch(p, s.DEFAULT, None, None, now, age, keep_resume=True)
+        self.assertEqual(s.target_ops(to_j, s.DEFAULT), [("played", now - 50, 1), ("resume", 600, now - 50)])
+        to_p, to_j = s.plan_watch(old, s.DEFAULT, None, None, now, age, keep_resume=True)
+        self.assertEqual(s.target_ops(to_j, s.DEFAULT), [("played", 1000, 1)])
+
     def test_rating(self):
         n = s.St(False, 0, 0, None, 0)
         r8 = n._replace(rating=8.0)
@@ -476,6 +538,112 @@ class WatchSync(unittest.TestCase):
         self.h.run()
         self.assertTrue(jstate(self.j, "J0").played)
         self.assertFalse(pstate(self.p, "m1").played)
+
+
+class KeepRewatchResume(unittest.TestCase):
+    """KEEP_REWATCH_RESUME=yes: a watched item keeps a resume point, both ways."""
+
+    def setUp(self):
+        self.p, self.j = make_servers()
+        self.h = Harness(self, self.p, self.j, SYNC_WATCHLIST="off", SYNC_PLAYLISTS="off",
+                         KEEP_REWATCH_RESUME="yes")
+
+    settle = WatchSync.settle
+
+    def watched_both(self, rk, jid, plays=1):
+        for _ in range(plays):  # one play per run: a first run copies just one play
+            self.p.scrobble(rk)
+            self.h.run()
+            tick()
+        self.assertEqual(jstate(self.j, jid).count, plays)
+
+    def test_plex_rewatch_partway_and_finished(self):
+        self.watched_both("m0", "J0")
+        self.p.progress("m0", 1500)
+        self.h.run()
+        st = jstate(self.j, "J0")
+        self.assertEqual((st.played, st.count, st.pos), (True, 1, 1500))
+        self.settle()
+        tick()
+        self.p.progress("m0", 2400)            # stopped again, later on
+        self.h.run()
+        self.assertEqual(jstate(self.j, "J0").pos, 2400)
+        self.settle()
+        tick()
+        self.p.scrobble("m0")                  # finished: one more play, resume point gone
+        self.h.run()
+        st = jstate(self.j, "J0")
+        self.assertEqual((st.played, st.count, st.pos), (True, 2, 0))
+        self.settle()
+
+    def test_jellyfin_rewatch_partway_and_finished(self):
+        self.watched_both("e0", "JE0", plays=2)
+        # a Jellyfin client stops partway; its ticks don't round to whole seconds
+        self.j.items["JE0"]["UserData"].update(PlaybackPositionTicks=900 * s.TICKS + 4_321_987,
+                                               LastPlayedDate=iso(CLOCK[0]))
+        self.h.run()
+        st = pstate(self.p, "e0")
+        self.assertEqual((st.played, st.count, st.pos), (True, 2, 900))
+        self.settle()
+        tick()
+        self.p.items["e0"]["viewOffset"] = 905_999  # Plex's own client nudges it by a few seconds: no event
+        self.settle()
+        tick()
+        self.j.items["JE0"]["UserData"].update(PlayCount=3, PlaybackPositionTicks=0, LastPlayedDate=iso(CLOCK[0]))
+        self.h.run()
+        st = pstate(self.p, "e0")
+        self.assertEqual((st.played, st.count, st.pos), (True, 3, 0))
+        self.settle()
+
+    def test_resume_point_cleared_without_a_new_play(self):
+        self.watched_both("m1", "J1", plays=3)
+        self.j.items["J1"]["UserData"].update(PlaybackPositionTicks=700 * s.TICKS, LastPlayedDate=iso(CLOCK[0]))
+        self.h.run()
+        self.assertEqual(pstate(self.p, "m1").pos, 700)
+        tick()
+        self.j.items["J1"]["UserData"].update(PlaybackPositionTicks=0, LastPlayedDate=iso(CLOCK[0]))
+        self.h.run()
+        st = pstate(self.p, "m1")
+        self.assertEqual((st.played, st.count, st.pos), (True, 3, 0))  # unscrobble + 3 scrobbles
+        self.settle()
+
+    def test_interrupted_clear_is_finished_next_run(self):
+        self.watched_both("m1", "J1", plays=2)
+        self.p.progress("m1", 700)
+        self.h.run()
+        tick()
+        self.j.items["J1"]["UserData"].update(PlaybackPositionTicks=0, LastPlayedDate=iso(CLOCK[0]))
+        self.p.fail_scrobble = 1               # Plex goes away right after the unscrobble
+        with self.assertRaises(ConnectionError):
+            self.h.run()
+        self.assertFalse(pstate(self.p, "m1").played)
+        self.h.run()                           # finishes the clear; Jellyfin is never unwatched
+        self.assertEqual(pstate(self.p, "m1")[:3], (True, 2, 0))
+        self.assertEqual(jstate(self.j, "J1")[:3], (True, 2, 0))
+        self.settle()
+
+    def test_turning_it_on_copies_nothing_old(self):
+        self.h.cfg["KEEP_REWATCH_RESUME"] = "no"
+        self.watched_both("m2", "J2")
+        self.p.progress("m2", 1000)            # a rewatch from before the setting was on
+        self.h.run()
+        self.assertEqual(jstate(self.j, "J2").pos, 0)
+        self.h.cfg["KEEP_REWATCH_RESUME"] = "yes"
+        self.settle()                          # existing resume points on watched items stay as they are
+        tick()
+        self.p.progress("m2", 1300)            # the next change is copied
+        self.h.run()
+        self.assertEqual(jstate(self.j, "J2")[:3], (True, 1, 1300))
+        self.settle()
+
+    def test_off_ignores_rewatch_resume_points(self):
+        self.h.cfg["KEEP_REWATCH_RESUME"] = "no"
+        self.watched_both("m3", "J3")
+        self.p.progress("m3", 1500)
+        self.j.items["J3"]["UserData"].update(PlaybackPositionTicks=800 * s.TICKS, LastPlayedDate=iso(CLOCK[0]))
+        self.settle()
+        self.assertEqual(pstate(self.p, "m3").pos, 1500)
+        self.assertEqual(jstate(self.j, "J3").pos, 800)
 
 
 class WatchlistSync(unittest.TestCase):
